@@ -150,3 +150,25 @@ python run.py legacy-wrist-calibrate --help
 原 `calibrate`、`wrist-calibrate`、`workspace-calibrate` 名称仍可用于旧脚本。`skeleton` 显式拒绝 `--workspace-calibration`、`--wrist-calibration` 及对应非空 `runtime_path`，避免加载历史文件改变自动映射。新模式要求 `--ik-backend teleop_dls --ik-task pose`。
 
 更多说明见 [当前桥接指南](docs/bridge.md) 和 [legacy 标定说明](docs/legacy-calibration.md)。
+
+## 可选 Docker 开发环境（`ros2-dev-workflow`）
+
+无需在宿主机手动安装 Python 3.12 / Pinocchio / ROS 2，可直接启动预装 ROS 2 Jazzy + Pinocchio + `roslibpy` + `pytest` 的可选开发容器（不影响本地原生环境）：
+
+```bash
+# Linux / macOS / WSL2
+./scripts/run_dev.sh
+./scripts/run_dev.sh python -m pytest -q app/src/tests
+./scripts/run_dev.sh python run.py replay examples/skeleton_demo.csv --dry-run --hand-ik-compute false
+
+# 如需包含 PyBullet 仿真依赖：
+./scripts/run_dev.sh --with-sim
+```
+
+```powershell
+# Windows (PowerShell + Docker Desktop)
+.\scripts\run_dev.ps1
+.\scripts\run_dev.ps1 -WithSim
+```
+
+支持 VS Code **Reopen in Container**（`.devcontainer/devcontainer.json`）。

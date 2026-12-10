@@ -1,0 +1,9 @@
+.git
+.github
+archive
+third_party
+app/data
+.venv
+__pycache__
+*.pyc
+.pytest_cache

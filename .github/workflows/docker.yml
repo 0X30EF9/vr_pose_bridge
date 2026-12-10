@@ -1,0 +1,25 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    paths: ["docker/**", ".devcontainer/**", ".dockerignore", "requirements_simulation.txt", "pyproject.toml", ".github/workflows/docker.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["docker/**", ".devcontainer/**", ".dockerignore", "requirements_simulation.txt", "pyproject.toml", ".github/workflows/docker.yml"]
+  workflow_dispatch:
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell scripts
+        run: |
+          bash -n docker/entrypoint.sh
+          bash -n scripts/run_dev.sh
+      - name: Build and verify container
+        run: |
+          docker build --build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g) -t vr-pose-bridge:ci -f docker/Dockerfile .
+          docker run --rm -v "$PWD:/workspaces/vr_pose_bridge" -w /workspaces/vr_pose_bridge vr-pose-bridge:ci \
+            bash -lc 'python -m pytest -q app/src/tests && python run.py replay examples/skeleton_demo.csv --dry-run --hand-ik-compute false'

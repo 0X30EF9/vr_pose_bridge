@@ -1,0 +1,17 @@
+{
+  "name": "VR Pose Bridge (ROS 2 Jazzy + Pinocchio)",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": "..",
+    "args": { "USER_ID": "1000", "GROUP_ID": "1000" }
+  },
+  "workspaceFolder": "/workspaces/vr_pose_bridge",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/vr_pose_bridge,type=bind",
+  "remoteUser": "rosuser",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python", "ms-iot.vscode-ros"],
+      "settings": { "python.defaultInterpreterPath": "/opt/venv/bin/python" }
+    }
+  }
+}
