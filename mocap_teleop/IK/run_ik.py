@@ -24,7 +24,87 @@ ARM_TEST_ENTRY = SOURCE_DIR / "arm_link_test.py"
 REPLAY_ENTRY = SOURCE_DIR / "mocap_replay_to_robot.py"
 PROTOCOL_ENTRY = SOURCE_DIR / "teleop_mocap_protocol.py"
 VISUALIZER_ENTRY = SOURCE_DIR / "visualize_joint_commands.py"
+WRIST_CALIBRATION_ENTRY = SOURCE_DIR / "calibrate_wrist.py"
+WORKSPACE_CALIBRATION_ENTRY = SOURCE_DIR / "teleop_workspace_calibration.py"
+PREFLIGHT_ENTRY = SOURCE_DIR / "teleop_preflight.py"
+WEB_PANEL_ENTRY = ROOT_DIR / "teleop_web.py"
 DEFAULT_CAPTURE_DIR = ROOT_DIR / "data" / "vr_udp_capture"
+
+TELEOP_PRESETS: dict[str, dict[str, Any]] = {
+    "safe_both": {
+        "label": "安全双臂 + 灵巧手（推荐默认）",
+        "description": "8Hz 限速、0.06 rad 单步保护，适合日常操作与首次调试",
+        "overrides": {
+            "control_side": "both",
+            "control_mode": "ik",
+            "position_scale": 0.65,
+            "orientation_scale": 0.35,
+            "safe_teleop": "true",
+            "safe_rate": 8.0,
+            "max_joint_delta_per_step": 0.06,
+            "hand_only": False,
+            "robot_command": "true",
+        },
+    },
+    "smooth_both": {
+        "label": "流畅双臂 + 灵巧手",
+        "description": "15Hz 响应、1.0x 位置缩放，适合熟练操作员流畅抓取",
+        "overrides": {
+            "control_side": "both",
+            "control_mode": "ik",
+            "position_scale": 1.0,
+            "orientation_scale": 0.5,
+            "safe_teleop": "true",
+            "safe_rate": 15.0,
+            "max_joint_delta_per_step": 0.08,
+            "hand_only": False,
+            "robot_command": "true",
+        },
+    },
+    "left_only": {
+        "label": "仅左臂 + 左手",
+        "description": "右臂保持静止，仅控制左侧手臂与灵巧手",
+        "overrides": {
+            "control_side": "left",
+            "control_mode": "ik",
+            "safe_teleop": "true",
+            "safe_rate": 8.0,
+            "hand_only": False,
+            "robot_command": "true",
+        },
+    },
+    "right_only": {
+        "label": "仅右臂 + 右手",
+        "description": "左臂保持静止，仅控制右侧手臂与灵巧手",
+        "overrides": {
+            "control_side": "right",
+            "control_mode": "ik",
+            "safe_teleop": "true",
+            "safe_rate": 8.0,
+            "hand_only": False,
+            "robot_command": "true",
+        },
+    },
+    "hand_only": {
+        "label": "仅灵巧手（不控臂）",
+        "description": "只运行双手 Revo2 IK，绝不向手臂或腰部发送指令",
+        "overrides": {
+            "control_side": "both",
+            "hand_only": True,
+            "robot_command": "true",
+        },
+    },
+    "dry_run": {
+        "label": "离线演练（算 IK 不动真机）",
+        "description": "完整运行动捕接收与 IK 解算，但不下发任何真机运动命令",
+        "overrides": {
+            "control_side": "both",
+            "control_mode": "ik",
+            "hand_only": False,
+            "robot_command": "false",
+        },
+    },
+}
 
 REQUIRED_MODULES = ("numpy", "scipy", "roslibpy")
 TELEOP_REQUIRED_MODULES = ("rclpy", "pinocchio", "casadi")
@@ -324,6 +404,47 @@ def parse_args() -> argparse.Namespace:
 
     subparsers.add_parser("menu", help="打开交互式 CLI 菜单")
 
+    preflight_parser = subparsers.add_parser("preflight", help="2 秒启动前一键体检（只读检查网络/动捕/标定/依赖）")
+    preflight_parser.add_argument("--host", default=None, help="覆盖 rosbridge 地址")
+    preflight_parser.add_argument("--port", type=int, default=None, help="覆盖 rosbridge 端口")
+    preflight_parser.add_argument("--udp-ip", default=None, help="覆盖动捕 UDP 监听地址")
+    preflight_parser.add_argument("--udp-port", type=int, default=None, help="覆盖动捕 UDP 端口")
+    preflight_parser.add_argument("--listen-seconds", type=float, default=1.0, help="动捕 UDP 监听时长")
+    preflight_parser.add_argument("--no-topic-probe", action="store_true", help="跳过 /arm/status 只读探测")
+    preflight_parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    web_parser = subparsers.add_parser("web", help="启动本地 Web 可视化遥控面板")
+    web_parser.add_argument("--host", default="0.0.0.0", help="Web 服务监听地址")
+    web_parser.add_argument("--port", type=int, default=8780, help="Web 服务端口")
+
+    calibrate_parser = subparsers.add_parser("calibrate", help="一键完成手腕与工作空间联合标定")
+    calibrate_parser.add_argument("--device-mode", choices=("glove", "auto"), default=None)
+    calibrate_parser.add_argument("--ip", default=None)
+    calibrate_parser.add_argument("--port", type=int, default=None)
+
+    wrist_cal_parser = subparsers.add_parser("wrist-calibrate", help="人体手腕枢轴标定")
+    wrist_cal_parser.add_argument("--stage", choices=("all", "capture", "analyze", "validate"), default="all")
+    wrist_cal_parser.add_argument("--input", type=Path, default=None)
+    wrist_cal_parser.add_argument("--device-mode", choices=("glove", "auto"), default=None)
+    wrist_cal_parser.add_argument("--ip", default=None)
+    wrist_cal_parser.add_argument("--port", type=int, default=None)
+    wrist_cal_parser.add_argument("--side", choices=("left", "right", "both"), default=None)
+    wrist_cal_parser.add_argument("--group-seconds", type=float, default=None)
+    wrist_cal_parser.add_argument("--capture-output", type=Path, default=None)
+    wrist_cal_parser.add_argument("--calibration-output", type=Path, default=None)
+
+    ws_cal_parser = subparsers.add_parser("workspace-calibrate", help="工作空间方向与安全边界标定")
+    ws_cal_parser.add_argument("--stage", choices=("guide", "capture", "analyze", "scan", "report", "all"), default="all")
+    ws_cal_parser.add_argument("--input", type=Path, default=None)
+    ws_cal_parser.add_argument("--device-mode", choices=("glove", "controller", "auto"), default=None)
+    ws_cal_parser.add_argument("--ip", default=None)
+    ws_cal_parser.add_argument("--port", type=int, default=None)
+    ws_cal_parser.add_argument("--side", choices=("left", "right", "both"), default=None)
+    ws_cal_parser.add_argument("--capture-output", type=Path, default=None)
+    ws_cal_parser.add_argument("--calibration-output", type=Path, default=None)
+    ws_cal_parser.add_argument("--wrist-calibration", type=Path, default=None)
+    ws_cal_parser.add_argument("--overwrite", action="store_true", default=None)
+
     check_parser = subparsers.add_parser("check", help="检查目录、入口文件和 Python 依赖")
     check_parser.add_argument("--teleop", action="store_true", default=None, help="同时检查遥操作所需 ROS2/Pinocchio 依赖")
 
@@ -351,6 +472,13 @@ def parse_args() -> argparse.Namespace:
     record_parser.add_argument("--no-jsonl", action="store_true", default=None, help="不保存 frames.jsonl")
 
     teleop_parser = subparsers.add_parser("teleop", help="启动动捕遥操作节点")
+    teleop_parser.add_argument("--preset", choices=tuple(TELEOP_PRESETS.keys()), default=None, help="一键场景预设（safe_both / smooth_both / left_only / right_only / hand_only / dry_run）")
+    teleop_parser.add_argument("--host", default=None, help="机器人 rosbridge 地址（默认读取 run_ik_config.json）")
+    teleop_parser.add_argument("--port", type=int, default=None, help="机器人 rosbridge 端口（默认读取 run_ik_config.json）")
+    teleop_parser.add_argument("--udp-ip", default=None, help="动捕 UDP 监听地址")
+    teleop_parser.add_argument("--udp-port", type=int, default=None, help="动捕 UDP 端口")
+    teleop_parser.add_argument("--control-port", type=int, default=18766, help="本机 HTTP 状态/控制端口（0=禁用）")
+    teleop_parser.add_argument("--no-hotkeys", action="store_true", default=False, help="禁用终端键盘快捷键监听")
     teleop_parser.add_argument("--device-mode", choices=("glove", "controller", "auto"), default=None, help="VR 设备模式：glove=手套，controller=手柄，auto=按已验证帧头分派")
     teleop_parser.add_argument("--skip-check", action="store_true", default=None, help="跳过启动前依赖检查")
     teleop_parser.add_argument("--control-side", choices=("left", "right", "both"), default=None, help="实时动捕控制侧")
@@ -519,6 +647,21 @@ def apply_config(args: argparse.Namespace) -> argparse.Namespace:
         apply_teleop_config(args, config)
         return args
 
+    if command == "wrist-calibrate":
+        apply_wrist_calibration_config(args, config)
+        return args
+
+    if command == "workspace-calibrate":
+        apply_workspace_calibration_config(args, config)
+        return args
+
+    if command == "preflight":
+        args.host = coalesce(args.host, cfg_get(config, "rosbridge", "host"))
+        args.port = coalesce(args.port, cfg_get(config, "rosbridge", "port"))
+        args.udp_ip = coalesce(args.udp_ip, cfg_get(config, "record", "ip"))
+        args.udp_port = coalesce(args.udp_port, cfg_get(config, "record", "port"))
+        return args
+
     if command in {"arm-test", "robot-test"}:
         apply_arm_test_config(args, config)
         return args
@@ -537,6 +680,20 @@ def config_bool(value: Any) -> bool:
 
 
 def apply_teleop_config(args: argparse.Namespace, config: dict[str, Any]) -> None:
+    preset_name = getattr(args, "preset", None)
+    if preset_name:
+        if preset_name not in TELEOP_PRESETS:
+            raise ValueError(f"未知遥操作预设: {preset_name}")
+        for key, value in TELEOP_PRESETS[preset_name]["overrides"].items():
+            if getattr(args, key, None) is None:
+                setattr(args, key, value)
+
+    args.host = coalesce(getattr(args, "host", None), cfg_get(config, "rosbridge", "host"))
+    args.port = coalesce(getattr(args, "port", None), cfg_get(config, "rosbridge", "port"))
+    args.udp_ip = coalesce(getattr(args, "udp_ip", None), cfg_get(config, "record", "ip"))
+    args.udp_port = coalesce(getattr(args, "udp_port", None), cfg_get(config, "record", "port"))
+    args.control_port = coalesce(getattr(args, "control_port", None), 18766)
+    args.no_hotkeys = bool(getattr(args, "no_hotkeys", False))
     args.device_mode = coalesce(args.device_mode, cfg_get(config, "teleop", "device_mode"))
     args.skip_check = coalesce(args.skip_check, cfg_get(config, "teleop", "skip_check"))
     args.control_side = coalesce(args.control_side, cfg_get(config, "teleop", "control_side"))
@@ -634,13 +791,83 @@ def apply_replay_config(args: argparse.Namespace, config: dict[str, Any]) -> Non
     args.yes = coalesce(args.yes, cfg_get(config, "replay", "yes"))
 
 
+def apply_wrist_calibration_config(args: argparse.Namespace, config: dict[str, Any]) -> None:
+    args.stage = coalesce(getattr(args, "stage", None), "all")
+    args.input = resolve_path(getattr(args, "input", None))
+    args.device_mode = coalesce(getattr(args, "device_mode", None), cfg_get(config, "wrist_calibration", "device_mode"))
+    args.ip = coalesce(getattr(args, "ip", None), cfg_get(config, "wrist_calibration", "ip"))
+    args.port = coalesce(getattr(args, "port", None), cfg_get(config, "wrist_calibration", "port"))
+    args.side = coalesce(getattr(args, "side", None), cfg_get(config, "wrist_calibration", "side"))
+    args.group_seconds = coalesce(getattr(args, "group_seconds", None), cfg_get(config, "wrist_calibration", "group_seconds"))
+    args.capture_output = resolve_path(
+        coalesce(getattr(args, "capture_output", None), cfg_get(config, "wrist_calibration", "capture_output"))
+    )
+    args.calibration_output = resolve_path(
+        coalesce(getattr(args, "calibration_output", None), cfg_get(config, "wrist_calibration", "calibration_output"))
+    )
+    for key in (
+        "min_samples",
+        "min_rotation_excitation",
+        "min_rotation_rank",
+        "max_outlier_fraction",
+        "max_pivot_rms",
+        "max_pivot_p95",
+        "max_wrist_validation_rms",
+        "huber_delta",
+    ):
+        setattr(args, key, coalesce(getattr(args, key, None), cfg_get(config, "wrist_calibration", key)))
+
+
+def apply_workspace_calibration_config(args: argparse.Namespace, config: dict[str, Any]) -> None:
+    args.stage = coalesce(getattr(args, "stage", None), "all")
+    args.input = resolve_path(getattr(args, "input", None))
+    args.device_mode = coalesce(getattr(args, "device_mode", None), cfg_get(config, "workspace_calibration", "device_mode"))
+    args.ip = coalesce(getattr(args, "ip", None), cfg_get(config, "workspace_calibration", "ip"))
+    args.port = coalesce(getattr(args, "port", None), cfg_get(config, "workspace_calibration", "port"))
+    args.side = coalesce(getattr(args, "side", None), cfg_get(config, "workspace_calibration", "side"))
+    args.capture_output = resolve_path(
+        coalesce(getattr(args, "capture_output", None), cfg_get(config, "workspace_calibration", "capture_output"))
+    )
+    args.calibration_output = resolve_path(
+        coalesce(getattr(args, "calibration_output", None), cfg_get(config, "workspace_calibration", "calibration_output"))
+    )
+    args.wrist_calibration = resolve_path(
+        coalesce(getattr(args, "wrist_calibration", None), cfg_get(config, "wrist_calibration", "calibration_output"))
+    )
+    args.overwrite = config_bool(coalesce(getattr(args, "overwrite", None), cfg_get(config, "workspace_calibration", "overwrite")))
+    for key in (
+        "capture_rate",
+        "home_seconds",
+        "move_seconds",
+        "hold_seconds",
+        "min_direction_displacement",
+        "max_direction_rms",
+        "min_valid_rate",
+        "min_direction_cosine",
+        "max_opposite_direction_cosine",
+        "position_error_threshold",
+        "orientation_error_threshold",
+        "joint_margin_rad",
+        "safe_boundary_ratio",
+        "scan_step",
+        "scan_max",
+        "control_frame",
+        "robot_home_q",
+    ):
+        setattr(args, key, coalesce(getattr(args, key, None), cfg_get(config, "workspace_calibration", key)))
+
+
 def command_prefix(args: argparse.Namespace) -> list[str]:
-    if args.conda_env:
+    if getattr(args, "python", None):
+        py_path = Path(str(args.python)).expanduser()
+        if py_path.is_file():
+            return [str(py_path)]
+    if getattr(args, "conda_env", None):
         current_env = os.environ.get("CONDA_DEFAULT_ENV")
         if current_env == str(args.conda_env):
             return [sys.executable]
-        return ["conda", "run", "-n", str(args.conda_env), "python"]
-    return [str(args.python)]
+        return ["conda", "run", "--no-capture-output", "-n", str(args.conda_env), "python"]
+    return [str(getattr(args, "python", None) or sys.executable)]
 
 
 def require_file(path: Path) -> None:
@@ -689,9 +916,186 @@ def check_environment(include_teleop: bool = False) -> int:
     return 0
 
 
-def run_child(command: list[str]) -> int:
+def run_child(command: list[str], cwd: Path | None = None) -> int:
     print("RUN", " ".join(str(part) for part in command))
-    return subprocess.call(command, cwd=SOURCE_DIR)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    return subprocess.call(command, cwd=cwd or SOURCE_DIR, env=env)
+
+
+def run_preflight_cli(args: argparse.Namespace) -> int:
+    require_file(PREFLIGHT_ENTRY)
+    command = command_prefix(args) + [
+        str(PREFLIGHT_ENTRY),
+        "--config", str(args.config),
+        "--host", str(args.host),
+        "--port", str(args.port),
+        "--udp-ip", str(args.udp_ip),
+        "--udp-port", str(args.udp_port),
+        "--listen-seconds", str(getattr(args, "listen_seconds", 1.0)),
+    ]
+    if getattr(args, "no_topic_probe", False):
+        command.append("--no-topic-probe")
+    if getattr(args, "json", False):
+        command.append("--json")
+    return run_child(command)
+
+
+def run_web_panel(args: argparse.Namespace) -> int:
+    require_file(WEB_PANEL_ENTRY)
+    command = command_prefix(args) + [
+        str(WEB_PANEL_ENTRY),
+        "--host", str(getattr(args, "host", "0.0.0.0")),
+        "--port", str(getattr(args, "port", 8780)),
+        "--config", str(args.config),
+    ]
+    return run_child(command, cwd=ROOT_DIR)
+
+
+def _is_reusable_direct_wrist_calibration(path: Path | None) -> bool:
+    if path is None or not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("valid") is not True or payload.get("control_point") != "anatomical_wrist":
+        return False
+    sides = payload.get("sides")
+    if not isinstance(sides, dict):
+        return False
+    for side in ("left", "right"):
+        side_data = sides.get(side)
+        if not isinstance(side_data, dict):
+            return False
+        if side_data.get("valid") is not True or side_data.get("position_source") != "wrist_joint":
+            return False
+    return True
+
+
+def run_wrist_calibration(args: argparse.Namespace) -> int:
+    require_file(WRIST_CALIBRATION_ENTRY)
+    stage = str(args.stage)
+    command = command_prefix(args) + [str(WRIST_CALIBRATION_ENTRY), stage]
+    if stage in {"analyze", "validate"}:
+        input_path = args.input or args.calibration_output
+        if input_path is None:
+            raise ValueError(f"wrist-calibrate --stage {stage} 需要 --input")
+        command.append(str(input_path))
+    if stage in {"all", "capture"}:
+        command.extend(
+            (
+                "--ip", str(args.ip),
+                "--port", str(args.port),
+                "--device-mode", str(args.device_mode),
+                "--side", str(args.side),
+                "--group-seconds", str(args.group_seconds),
+                "--output", str(args.capture_output),
+            )
+        )
+    if stage == "validate":
+        command.extend(("--side", str(args.side)))
+    if stage in {"all", "analyze"}:
+        command.extend(
+            (
+                "--calibration-output", str(args.calibration_output),
+                "--min-samples", str(args.min_samples),
+                "--min-rotation-excitation", str(args.min_rotation_excitation),
+                "--min-rotation-rank", str(args.min_rotation_rank),
+                "--max-outlier-fraction", str(args.max_outlier_fraction),
+                "--max-pivot-rms", str(args.max_pivot_rms),
+                "--max-pivot-p95", str(args.max_pivot_p95),
+                "--max-wrist-validation-rms", str(args.max_wrist_validation_rms),
+                "--huber-delta", str(args.huber_delta),
+            )
+        )
+    return run_child(command)
+
+
+def run_workspace_calibration(args: argparse.Namespace) -> int:
+    require_file(WORKSPACE_CALIBRATION_ENTRY)
+    command = command_prefix(args) + [
+        str(WORKSPACE_CALIBRATION_ENTRY),
+        "--stage", str(args.stage),
+        "--device-mode", str(args.device_mode),
+        "--ip", str(args.ip),
+        "--port", str(args.port),
+        "--side", str(args.side),
+        "--capture-output", str(args.capture_output),
+        "--calibration-output", str(args.calibration_output),
+        "--capture-rate", str(args.capture_rate),
+        "--home-seconds", str(args.home_seconds),
+        "--move-seconds", str(args.move_seconds),
+        "--hold-seconds", str(args.hold_seconds),
+        "--min-direction-displacement", str(args.min_direction_displacement),
+        "--max-direction-rms", str(args.max_direction_rms),
+        "--min-valid-rate", str(args.min_valid_rate),
+        "--min-direction-cosine", str(args.min_direction_cosine),
+        "--max-opposite-direction-cosine", str(args.max_opposite_direction_cosine),
+        "--position-error-threshold", str(args.position_error_threshold),
+        "--orientation-error-threshold", str(args.orientation_error_threshold),
+        "--joint-margin-rad", str(args.joint_margin_rad),
+        "--safe-boundary-ratio", str(args.safe_boundary_ratio),
+        "--scan-step", str(args.scan_step),
+        "--scan-max", str(args.scan_max),
+        "--control-frame", str(args.control_frame),
+    ]
+    if args.input is not None:
+        command.extend(("--input", str(args.input)))
+    if args.wrist_calibration is not None:
+        command.extend(("--wrist-calibration", str(args.wrist_calibration)))
+    if args.overwrite:
+        command.append("--overwrite")
+    if args.robot_home_q:
+        command.append("--robot-home-q")
+        command.extend(str(value) for value in args.robot_home_q)
+    return run_child(command)
+
+
+def run_combined_calibration(args: argparse.Namespace) -> int:
+    config = args.launcher_config
+    wrist_path = resolve_path(cfg_get(config, "wrist_calibration", "calibration_output"))
+    final_path = resolve_path(cfg_get(config, "workspace_calibration", "calibration_output"))
+    if wrist_path is None or final_path is None:
+        raise ValueError("标定输出路径未配置")
+
+    reusable = _is_reusable_direct_wrist_calibration(wrist_path)
+    wrist_args = make_menu_args(
+        args,
+        "wrist-calibrate",
+        stage="validate" if reusable else "all",
+        input=wrist_path if reusable else None,
+        device_mode=getattr(args, "device_mode", None),
+        ip=getattr(args, "ip", None),
+        port=getattr(args, "port", None),
+    )
+    wrist_code = run_wrist_calibration(wrist_args)
+    if wrist_code != 0:
+        return wrist_code
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    candidate_path = final_path.with_name(f".{final_path.stem}.{int(time.time() * 1_000_000)}.candidate.json")
+    workspace_args = make_menu_args(
+        args,
+        "workspace-calibrate",
+        stage="all",
+        wrist_calibration=wrist_path,
+        calibration_output=candidate_path,
+        overwrite=True,
+        device_mode=getattr(args, "device_mode", None),
+        ip=getattr(args, "ip", None),
+        port=getattr(args, "port", None),
+    )
+    try:
+        ws_code = run_workspace_calibration(workspace_args)
+        if ws_code == 0 and candidate_path.is_file():
+            os.replace(candidate_path, final_path)
+            return 0
+        return ws_code if ws_code != 0 else 1
+    finally:
+        candidate_path.unlink(missing_ok=True)
 
 
 def run_record(args: argparse.Namespace) -> int:
@@ -755,6 +1159,11 @@ def run_teleop(args: argparse.Namespace) -> int:
             return check_code
     command = command_prefix(args) + [
         str(TELEOP_ENTRY),
+        "--host", str(args.host),
+        "--port", str(args.port),
+        "--udp-ip", str(args.udp_ip),
+        "--udp-port", str(args.udp_port),
+        "--control-port", str(args.control_port),
         "--device-mode", str(args.device_mode),
         "--control-side", str(args.control_side),
         "--control-mode", str(args.control_mode),
@@ -769,6 +1178,8 @@ def run_teleop(args: argparse.Namespace) -> int:
         "--hand-control-json", json.dumps(args.launcher_config["hand_control"], separators=(",", ":")),
         "--robot-command", str(args.robot_command),
     ]
+    if getattr(args, "no_hotkeys", False):
+        command.append("--no-hotkeys")
     if args.workspace_calibration is not None and args.workspace_calibration.is_file():
         command.extend(("--workspace-calibration", str(args.workspace_calibration)))
     if args.wrist_calibration is not None and args.wrist_calibration.is_file():
@@ -1098,11 +1509,11 @@ def prompt_device_mode(default: str) -> str:
 def make_menu_args(base: argparse.Namespace, command: str, **values: Any) -> argparse.Namespace:
     args = argparse.Namespace(
         command=command,
-        config=base.config,
+        config=getattr(base, "config", CONFIG_PATH),
         launcher_config=base.launcher_config,
-        python=base.python,
-        conda_env=base.conda_env,
-        no_pause=base.no_pause,
+        python=getattr(base, "python", sys.executable),
+        conda_env=getattr(base, "conda_env", None),
+        no_pause=getattr(base, "no_pause", False),
         **values,
     )
 
@@ -1196,6 +1607,13 @@ def make_menu_args(base: argparse.Namespace, command: str, **values: Any) -> arg
         args.no_jsonl = not bool(cfg_get(base.launcher_config, "record", "save_jsonl"))
     elif command == "teleop":
         ensure_none_fields(
+            "preset",
+            "host",
+            "port",
+            "udp_ip",
+            "udp_port",
+            "control_port",
+            "no_hotkeys",
             "device_mode",
             "skip_check",
             "control_side",
@@ -1224,41 +1642,53 @@ def make_menu_args(base: argparse.Namespace, command: str, **values: Any) -> arg
             "hand_ik_diagnostic_csv",
         )
         apply_teleop_config(args, base.launcher_config)
+    elif command == "wrist-calibrate":
+        ensure_none_fields(
+            "stage",
+            "input",
+            "device_mode",
+            "ip",
+            "port",
+            "side",
+            "group_seconds",
+            "capture_output",
+            "calibration_output",
+        )
+        apply_wrist_calibration_config(args, base.launcher_config)
+    elif command == "workspace-calibrate":
+        ensure_none_fields(
+            "stage",
+            "input",
+            "device_mode",
+            "ip",
+            "port",
+            "side",
+            "capture_output",
+            "calibration_output",
+            "wrist_calibration",
+            "overwrite",
+        )
+        apply_workspace_calibration_config(args, base.launcher_config)
+    elif command == "preflight":
+        args.host = coalesce(getattr(args, "host", None), cfg_get(base.launcher_config, "rosbridge", "host"))
+        args.port = coalesce(getattr(args, "port", None), cfg_get(base.launcher_config, "rosbridge", "port"))
+        args.udp_ip = coalesce(getattr(args, "udp_ip", None), cfg_get(base.launcher_config, "record", "ip"))
+        args.udp_port = coalesce(getattr(args, "udp_port", None), cfg_get(base.launcher_config, "record", "port"))
+        args.listen_seconds = coalesce(getattr(args, "listen_seconds", None), 1.0)
+        args.no_topic_probe = bool(getattr(args, "no_topic_probe", False))
+        args.json = bool(getattr(args, "json", False))
     elif command == "test":
         args.port = cfg_get(base.launcher_config, "environment", "self_test_port")
         args.output = resolve_path(cfg_get(base.launcher_config, "environment", "self_test_output"))
     return args
 
 
-def run_menu_teleop(base: argparse.Namespace) -> int:
-    config = base.launcher_config
-    device_mode = prompt_device_mode(str(cfg_get(config, "teleop", "device_mode")))
-    print("遥操作模式: 1=完整手臂+腰部+双手，2=仅双手")
-    hand_only_choice = prompt_text("选择遥操作模式", "2" if cfg_get(config, "teleop", "hand_only") else "1")
-    if hand_only_choice not in {"1", "2"}:
-        print("遥操作模式必须是 1 或 2。")
-        return 1
-    hand_only = hand_only_choice == "2"
-    print(
-        "实时动捕配置: "
-        f"device_mode={device_mode}, "
-        f"hand_only={hand_only}, "
-        f"side={cfg_get(config, 'teleop', 'control_side')}, "
-        f"control_mode={cfg_get(config, 'teleop', 'control_mode')}, "
-        f"ik_backend={cfg_get(config, 'teleop', 'ik_backend')}, "
-        f"ik_task={cfg_get(config, 'teleop', 'ik_task')}, "
-        f"position_scale={cfg_get(config, 'teleop', 'position_scale')}, "
-        f"orientation_scale={cfg_get(config, 'teleop', 'orientation_scale')}, "
-        f"safe={cfg_get(config, 'teleop', 'safe_teleop')}, "
-        f"safe_rate={cfg_get(config, 'teleop', 'safe_rate')}, "
-        f"max_step={cfg_get(config, 'teleop', 'max_joint_delta_per_step')}, "
-        f"max_baseline_delta={cfg_get(config, 'teleop', 'max_command_delta_from_baseline')}, "
-        f"publish={cfg_get(config, 'teleop', 'robot_command')}, "
-        f"rosbridge={cfg_get(config, 'rosbridge', 'host')}:{cfg_get(config, 'rosbridge', 'port')}"
-    )
-    return run_teleop(
-        make_menu_args(base, "teleop", device_mode=device_mode, hand_only=hand_only)
-    )
+def save_launcher_config(config_path: Path, config: dict[str, Any]) -> None:
+    tmp_path = config_path.with_name(f".{config_path.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(config, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp_path, config_path)
 
 
 def run_menu_record(base: argparse.Namespace) -> int:
@@ -1317,42 +1747,128 @@ def run_menu_arm_test(base: argparse.Namespace) -> int:
     return run_arm_test(make_menu_args(base, "arm-test"))
 
 
+def run_menu_teleop(base: argparse.Namespace, preset: str | None = None) -> int:
+    config = base.launcher_config
+    args = make_menu_args(base, "teleop", preset=preset)
+    preset_label = TELEOP_PRESETS[preset]["label"] if preset else "按当前 run_ik_config.json 配置"
+    print(
+        f"\n即将启动实时动捕遥操作 [{preset_label}]\n"
+        f"  机器人 rosbridge : {args.host}:{args.port}\n"
+        f"  动捕 UDP 监听    : {args.udp_ip}:{args.udp_port} ({args.device_mode})\n"
+        f"  控制侧 / 仅手部  : {args.control_side} / hand_only={args.hand_only}\n"
+        f"  位置 / 旋转缩放  : {args.position_scale} / {args.orientation_scale}\n"
+        f"  安全限速 / 步长  : safe={args.safe_teleop}, {args.safe_rate}Hz, max_step={args.max_joint_delta_per_step} rad\n"
+        f"  真机指令下发     : {'开启' if args.robot_command == 'true' else '关闭（演练模式）'}\n"
+        "  运行中热键       : [空格]=暂停/恢复(离合器) | [R]=重设零位 | [+/-]=调缩放 | [1/2/3]=切臂 | [E]=急停 | [Q]=退出"
+    )
+    return run_teleop(args)
+
+
+def run_menu_presets(base: argparse.Namespace) -> int:
+    preset_keys = list(TELEOP_PRESETS.keys())
+    print("\n=== 选择场景预设 ===")
+    for idx, key in enumerate(preset_keys, start=1):
+        item = TELEOP_PRESETS[key]
+        print(f"{idx}. {item['label']} — {item['description']}")
+    print("0. 返回主菜单")
+    choice = prompt_text("选择预设编号", "1")
+    if choice == "0":
+        return 0
+    if not choice.isdigit() or not (1 <= int(choice) <= len(preset_keys)):
+        print("未知预设编号。")
+        return 1
+    return run_menu_teleop(base, preset=preset_keys[int(choice) - 1])
+
+
+def run_menu_quick_config(base: argparse.Namespace) -> int:
+    config = base.launcher_config
+    print("\n=== 快速修改常用配置（直接回车保持不变）===")
+    rb_host = prompt_text("机器人 Rosbridge IP", str(cfg_get(config, "rosbridge", "host")))
+    rb_port = prompt_text("机器人 Rosbridge 端口", str(cfg_get(config, "rosbridge", "port")))
+    udp_port = prompt_text("动捕手套 UDP 端口", str(cfg_get(config, "record", "port")))
+    side = prompt_text("默认控制侧 (both/left/right)", str(cfg_get(config, "teleop", "control_side")))
+    pos_scale = prompt_text("位置缩放 position_scale (0.2~1.2)", str(cfg_get(config, "teleop", "position_scale")))
+    ori_scale = prompt_text("旋转缩放 orientation_scale (0.0~1.0)", str(cfg_get(config, "teleop", "orientation_scale")))
+    safe_rate = prompt_text("安全发布频率 safe_rate (Hz)", str(cfg_get(config, "teleop", "safe_rate")))
+    max_step = prompt_text("单步最大关节变化 max_joint_delta_per_step (rad)", str(cfg_get(config, "teleop", "max_joint_delta_per_step")))
+    robot_cmd = prompt_text("开启真机下发 robot_command (true/false)", str(cfg_get(config, "teleop", "robot_command")).lower())
+    hand_pub = prompt_text("开启灵巧手下发 hand_control.publish (true/false)", str(cfg_get(config, "hand_control", "publish")).lower())
+
+    try:
+        config["rosbridge"]["host"] = rb_host.strip()
+        config["rosbridge"]["port"] = int(rb_port)
+        config["record"]["port"] = int(udp_port)
+        if side.strip() in {"both", "left", "right"}:
+            config["teleop"]["control_side"] = side.strip()
+        config["teleop"]["position_scale"] = float(pos_scale)
+        config["teleop"]["orientation_scale"] = float(ori_scale)
+        config["teleop"]["safe_rate"] = float(safe_rate)
+        config["teleop"]["max_joint_delta_per_step"] = float(max_step)
+        config["teleop"]["robot_command"] = config_bool(robot_cmd)
+        config["hand_control"]["publish"] = config_bool(hand_pub)
+        save_launcher_config(base.config, config)
+        print(f"配置已保存到 {base.config}")
+        return 0
+    except Exception as exc:
+        print(f"保存配置失败: {exc}")
+        return 1
+
+
 def print_menu(base: argparse.Namespace) -> None:
-    print("\n=== IK 动捕遥操作控制台 ===")
-    print(f"配置文件: {base.config}")
-    print("1. 环境检测")
-    print("2. VR UDP 数采")
-    print("3. 数采动作回放")
-    print("4. 启动实时动捕遥操作")
-    print("5. 查看最近一次关节角曲线")
-    print("0. 退出")
+    cfg = base.launcher_config
+    rb = f"{cfg_get(cfg, 'rosbridge', 'host')}:{cfg_get(cfg, 'rosbridge', 'port')}"
+    udp = f"{cfg_get(cfg, 'record', 'ip')}:{cfg_get(cfg, 'record', 'port')}"
+    pub_tag = "真机下发" if cfg_get(cfg, "teleop", "robot_command") else "演练不下发"
+    print("\n==========================================")
+    print("       天工 动捕遥操作 一键控制台")
+    print("==========================================")
+    print(f"  机器人: {rb} | 动捕UDP: {udp} | 模式: {pub_tag}")
+    print(f"  Web面板: http://<本机IP>:8780")
+    print("------------------------------------------")
+    print("  1. 一键开始遥操作（按当前配置直接启动）")
+    print("  2. 场景预设启动（安全双臂 / 流畅双臂 / 单臂 / 仅手 / 离线演练）")
+    print("  3. 启动前一键体检（2秒全链路绿/红灯）")
+    print("  4. 一键标定（手腕 + 工作空间向导）")
+    print("  5. 工具箱（数采 / 回放 / 关节曲线 / 链路测试）")
+    print("  6. 快速修改常用配置并保存")
+    print("  7. 启动 Web 可视化遥控面板（前台）")
+    print("  0. 退出")
 
 
-def print_environment_menu() -> None:
-    print("\n=== 环境检测 ===")
-    print("1. 基础环境检查")
-    print("2. 完整自测：编译 + 模拟 UDP 数采")
-    print("3. 手臂与双灵巧手链路检测：顺序执行小幅动作并自动复位")
+def print_tools_menu() -> None:
+    print("\n=== 工具箱 ===")
+    print("1. VR UDP 数采")
+    print("2. 数采动作回放")
+    print("3. 查看最近一次关节角曲线")
+    print("4. 手臂与双灵巧手链路测试（小幅动作并自动复位）")
+    print("5. 基础依赖检查 + 编译与模拟 UDP 自测")
     print("0. 返回主菜单")
 
 
 def wait_after_action(base: argparse.Namespace) -> None:
     if not getattr(base, "no_pause", False):
-        input("\n操作结束，按回车返回菜单...")
+        try:
+            input("\n操作结束，按回车返回菜单...")
+        except EOFError:
+            pass
 
 
-def run_environment_menu(base: argparse.Namespace) -> int:
+def run_tools_menu(base: argparse.Namespace) -> int:
     while True:
-        print_environment_menu()
-        choice = prompt_text("选择检测项", "0")
+        print_tools_menu()
+        choice = prompt_text("选择工具项", "0")
         if choice == "0":
             return 0
         if choice == "1":
-            code = check_environment(include_teleop=cfg_get(base.launcher_config, "environment", "basic_include_teleop"))
+            code = run_menu_record(base)
         elif choice == "2":
-            code = run_test(make_menu_args(base, "test"))
+            code = run_menu_replay(base)
         elif choice == "3":
+            code = run_menu_visualize(base)
+        elif choice == "4":
             code = run_menu_arm_test(base)
+        elif choice == "5":
+            code = run_test(make_menu_args(base, "test"))
         else:
             print("未知选项。")
             continue
@@ -1364,19 +1880,23 @@ def run_environment_menu(base: argparse.Namespace) -> int:
 def run_interactive_menu(base: argparse.Namespace) -> int:
     while True:
         print_menu(base)
-        choice = prompt_text("选择操作", "0")
+        choice = prompt_text("选择操作", "1")
         if choice == "0":
             return 0
         if choice == "1":
-            code = run_environment_menu(base)
-        elif choice == "2":
-            code = run_menu_record(base)
-        elif choice == "3":
-            code = run_menu_replay(base)
-        elif choice == "4":
             code = run_menu_teleop(base)
+        elif choice == "2":
+            code = run_menu_presets(base)
+        elif choice == "3":
+            code = run_preflight_cli(make_menu_args(base, "preflight"))
+        elif choice == "4":
+            code = run_combined_calibration(base)
         elif choice == "5":
-            code = run_menu_visualize(base)
+            code = run_tools_menu(base)
+        elif choice == "6":
+            code = run_menu_quick_config(base)
+        elif choice == "7":
+            code = run_web_panel(make_menu_args(base, "web", host="0.0.0.0", port=8780))
         else:
             print("未知选项。")
             continue
@@ -1389,6 +1909,16 @@ def main() -> int:
     args = parse_args()
     if args.command is None or args.command == "menu":
         return run_interactive_menu(args)
+    if args.command == "preflight":
+        return run_preflight_cli(args)
+    if args.command == "web":
+        return run_web_panel(args)
+    if args.command == "calibrate":
+        return run_combined_calibration(args)
+    if args.command == "wrist-calibrate":
+        return run_wrist_calibration(args)
+    if args.command == "workspace-calibrate":
+        return run_workspace_calibration(args)
     if args.command == "check":
         return check_environment(include_teleop=args.teleop)
     if args.command == "test":

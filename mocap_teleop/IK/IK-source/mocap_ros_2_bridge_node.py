@@ -1,13 +1,25 @@
 import argparse
+from collections import deque
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+from logging.handlers import RotatingFileHandler
+import select
 import socket
+import sys
 import time
 import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - Windows fallback
+    termios = None
+    tty = None
 
 import numpy as np
 import rclpy
@@ -146,11 +158,167 @@ ENABLE_LOCAL_LOG = True
 LOG_TO_CONSOLE = False
 LOG_DIR = Path(__file__).resolve().parent / "log"
 LOG_FILE_NAME = "mocap_ik_bridge.log"
+LOG_MAX_BYTES = 20 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
 LOG_MOCAP_DATA = True
 LOG_IK_RESULT = True
 LOG_ROBOT_COMMAND = True
-LOG_EVERY_N_FRAMES = 1  # 20Hz 长时间运行时可改成 5/10 减少日志量
+LOG_EVERY_N_FRAMES = 5  # 默认每 5 帧记录一次并按 20MB x 5 轮转，防止日志无限膨胀
+
+# 运行时交互与 Web 状态控制接口
+CONTROL_API_HOST = "127.0.0.1"
+CONTROL_API_PORT = 18766
+ENABLE_TTY_HOTKEYS = True
+MAX_BRANCH_FLIP_STEP_RAD = 0.50
 # ==============================================================================
+
+
+STARTUP_REASON_ZH: dict[str, str] = {
+    "left_upper_arm_not_down": "左大臂请自然垂下",
+    "left_forearm_not_down": "左前臂请自然垂下",
+    "left_wrist_not_below_shoulder": "左手腕请放到肩部下方",
+    "left_wrist_too_far_lateral": "左手请靠近身体左侧",
+    "right_upper_arm_not_down": "右大臂请自然垂下",
+    "right_forearm_not_down": "右前臂请自然垂下",
+    "right_wrist_not_below_shoulder": "右手腕请放到肩部下方",
+    "right_wrist_too_far_lateral": "右手请靠近身体右侧",
+    "natural_down_pose_unstable": "双手请保持静止不要晃动",
+    "robot_arm_state_invalid": "等待机器人手臂关节反馈 (/arm/status)",
+    "runtime_home_position_invalid": "动捕手腕坐标无效，请检查遮挡",
+}
+
+
+def format_startup_hints_zh(
+    reasons: tuple[str, ...] | list[str],
+    held_seconds: float,
+    target_seconds: float,
+) -> list[str]:
+    hints: list[str] = []
+    for reason in reasons:
+        if reason == "holding_natural_down":
+            hints.append(f"姿态已达标，请保持静止 {held_seconds:.1f}/{target_seconds:.1f}s")
+        else:
+            hints.append(STARTUP_REASON_ZH.get(reason, str(reason)))
+    if not hints:
+        hints.append("自然下垂对齐已完成")
+    return hints
+
+
+def snapshot_solver_state(ik_solver: Any) -> dict[str, Any]:
+    """保存求解器内部 warm-start 状态，用于在候选解被拒绝时回滚。"""
+    if ik_solver is None:
+        return {}
+    state: dict[str, Any] = {}
+    if hasattr(ik_solver, "home_q") and getattr(ik_solver, "home_q") is not None:
+        state["home_q"] = np.asarray(ik_solver.home_q, dtype=float).copy()
+    if hasattr(ik_solver, "last_waist_position"):
+        state["last_waist_position"] = getattr(ik_solver, "last_waist_position")
+    inner_solver = getattr(ik_solver, "solver", None)
+    if inner_solver is not None and hasattr(inner_solver, "init_data") and inner_solver.init_data is not None:
+        state["solver_init_data"] = np.asarray(inner_solver.init_data, dtype=float).copy()
+    return state
+
+
+def restore_solver_state(ik_solver: Any, state: dict[str, Any]) -> None:
+    """回滚求解器 warm-start 状态，防止被拒绝的帧污染下一帧求解初值。"""
+    if ik_solver is None or not state:
+        return
+    if "home_q" in state:
+        ik_solver.home_q = state["home_q"].copy()
+    if "last_waist_position" in state:
+        ik_solver.last_waist_position = state["last_waist_position"]
+    inner_solver = getattr(ik_solver, "solver", None)
+    if inner_solver is not None and "solver_init_data" in state:
+        inner_solver.init_data = state["solver_init_data"].copy()
+
+
+def clamp_and_validate_ik_candidate(
+    sol_q: np.ndarray,
+    reference_q: np.ndarray,
+    joint_limits: list[tuple[float, float]],
+    control_side: str,
+    wrist_errors: dict[str, float],
+    max_step: float,
+    *,
+    max_branch_jump: float = MAX_BRANCH_FLIP_STEP_RAD,
+    soft_limit_margin_rad: float = 0.01,
+    max_wrist_position_error_m: float = 0.010,
+) -> tuple[np.ndarray, dict[str, tuple[str, ...]], bool]:
+    """先区分真跳变(分支翻转)与正常快速移动，对平滑运动做单步限幅后再过腕部安全门禁。"""
+    raw_q = np.asarray(sol_q, dtype=float).reshape(-1)
+    ref_q = np.asarray(reference_q, dtype=float).reshape(-1)
+    if control_side == "left":
+        active_indices = list(range(0, 7))
+    elif control_side == "right":
+        active_indices = list(range(7, 14))
+    else:
+        active_indices = list(range(0, 14))
+
+    raw_step = float(np.max(np.abs(raw_q[active_indices] - ref_q[active_indices]))) if active_indices else 0.0
+    clamped = False
+    if raw_step > float(max_step) and raw_step <= float(max_branch_jump):
+        candidate_q = ref_q + np.clip(raw_q - ref_q, -float(max_step), float(max_step))
+        lowers = np.asarray([item[0] for item in joint_limits], dtype=float)
+        uppers = np.asarray([item[1] for item in joint_limits], dtype=float)
+        candidate_q = np.clip(candidate_q, lowers, uppers)
+        clamped = True
+    else:
+        candidate_q = raw_q
+
+    reasons = validate_wrist_behavior_candidate(
+        candidate_q=candidate_q,
+        reference_q=ref_q,
+        joint_limits=joint_limits,
+        control_side=control_side,
+        wrist_position_error_by_side=wrist_errors,
+        limits=WristBehaviorLimits(
+            max_wrist_step_rad=float(max_step) + 1e-9,
+            max_elbow_step_rad=float(max_step) + 1e-9,
+            soft_limit_margin_rad=soft_limit_margin_rad,
+            max_wrist_position_error_m=max_wrist_position_error_m,
+        ),
+    )
+    return candidate_q, reasons, clamped
+
+
+def _build_control_api_handler(node_ref: "MocapBridgeNode"):
+    class ControlAPIHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            return
+
+        def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(to_jsonable(payload), ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] in {"/status", "/health"}:
+                try:
+                    self._send_json(200, node_ref.get_status_dict())
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/action":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(max(0, min(length, 65536)))
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON body must be an object")
+                result = node_ref.handle_control_action(payload)
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+
+    return ControlAPIHandler
 
 
 def make_transform(position: np.ndarray, rotation_matrix: np.ndarray) -> np.ndarray:
@@ -307,6 +475,36 @@ class MocapBridgeNode(Node):
         self.startup_pose_locked = False
         self.robot_home_initialized = False
 
+        # 运行时状态、离合器/急停/重设零位控制与遥测指标
+        self.started_at = time.time()
+        self.control_lock = threading.RLock()
+        self.teleop_paused = False
+        self.estop_active = False
+        self.rezero_requested = False
+        self.shutdown_requested = False
+        self.frames_total = 0
+        self.frames_published = 0
+        self.frames_rejected = 0
+        self.last_ik_cost_ms: float | None = None
+        self.last_wrist_errors_mm: dict[str, float] = {}
+        self.last_warning = ""
+        self.udp_packet_count = 0
+        self.udp_packet_times: deque[float] = deque(maxlen=120)
+        self.startup_status_summary: dict[str, Any] = {
+            "locked": bool(HAND_ONLY_MODE),
+            "held_seconds": 0.0,
+            "target_seconds": float(STARTUP_HOLD_SECONDS),
+            "progress": 1.0 if HAND_ONLY_MODE else 0.0,
+            "reasons": [],
+            "hints_zh": ["仅灵巧手模式已就绪"] if HAND_ONLY_MODE else ["等待动捕数据与自然下垂姿态"],
+        }
+        self.control_server: ThreadingHTTPServer | None = None
+        self.control_server_thread: threading.Thread | None = None
+        self._hotkey_stop = threading.Event()
+        self._hotkey_thread: threading.Thread | None = None
+        self._orig_termios = None
+        self._hotkey_fd: int | None = None
+
         self._init_robot_io()
 
         self.udp_ip = UDP_IP
@@ -324,22 +522,30 @@ class MocapBridgeNode(Node):
         self.timer = self.create_timer(1.0 / CONTROL_RATE_HZ, self.control_loop)
         self.udp_thread = threading.Thread(target=self.udp_receive_loop, daemon=True)
         self.udp_thread.start()
+        self._start_control_api()
+        self._start_hotkey_listener()
 
         self.get_logger().info(
-            f"动捕桥接节点已启动，UDP={self.udp_port}, device_mode={MOCAP_DEVICE_MODE}, "
+            f"动捕桥接节点已启动，rosbridge={ROSBRIDGE_HOST}:{ROSBRIDGE_PORT}, "
+            f"UDP={self.udp_ip}:{self.udp_port}, device_mode={MOCAP_DEVICE_MODE}, "
             f"side={CONTROL_SIDE}, "
             f"mode={CONTROL_MODE}, ik_backend={IK_SOLVER_BACKEND}, ik_task={IK_TASK_MODE}, "
             f"position_scale={MOCAP_RELATIVE_POSITION_SCALE}, orientation_scale={MOCAP_RELATIVE_ORIENTATION_SCALE}, "
             f"backend={COMMAND_BACKEND}, publish={ENABLE_ROBOT_COMMAND}, hand_only={HAND_ONLY_MODE}, "
             f"safe={SAFE_TELEOP_MODE}, "
             f"safe_rate={SAFE_COMMAND_RATE_HZ}Hz, max_step={MAX_JOINT_DELTA_PER_STEP}, "
-            f"max_baseline_delta={MAX_COMMAND_DELTA_FROM_BASELINE}"
+            f"max_baseline_delta={MAX_COMMAND_DELTA_FROM_BASELINE}, control_api=127.0.0.1:{CONTROL_API_PORT}"
         )
         if not HAND_ONLY_MODE:
             self.get_logger().info(
                 "STARTUP_HOME_WAIT 请保持人体双臂自然下垂且静止；"
                 "机器人只需保持当前姿态并提供有效关节反馈；"
                 f"连续通过 {STARTUP_HOLD_SECONDS:.1f}s 后才启用手臂和腰部命令"
+            )
+        if self._hotkey_thread is not None:
+            self.get_logger().info(
+                "快捷键已启用: [空格]=暂停/恢复(离合器,恢复自动重对齐) | [R]=重设零位 | "
+                "[+/-]=微调缩放 | [1/2/3]=左/右/双臂 | [E]=急停 | [Q]=退出"
             )
 
     def _init_local_logger(self) -> logging.Logger | None:
@@ -353,11 +559,18 @@ class MocapBridgeNode(Node):
 
         log_path = LOG_DIR / LOG_FILE_NAME
         if not any(isinstance(handler, logging.FileHandler) and Path(handler.baseFilename) == log_path for handler in logger.handlers):
-            file_handler = logging.FileHandler(log_path, encoding="utf-8")
+            file_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=LOG_MAX_BYTES,
+                backupCount=LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
             file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             logger.addHandler(file_handler)
 
-        self.get_logger().info(f"本地日志写入: {log_path}")
+        self.get_logger().info(
+            f"本地日志写入: {log_path} (轮转 {LOG_MAX_BYTES // (1024 * 1024)}MB x {LOG_BACKUP_COUNT}, 每 {LOG_EVERY_N_FRAMES} 帧记录)"
+        )
         return logger
 
     def _init_robot_io(self):
@@ -444,6 +657,8 @@ class MocapBridgeNode(Node):
 
                 with self.data_lock:
                     self.latest_mocap_data = mocap_data
+                    self.udp_packet_count += 1
+                    self.udp_packet_times.append(receive_time)
 
                 if self.should_log() and LOG_MOCAP_DATA:
                     self.log_section(
@@ -576,6 +791,18 @@ class MocapBridgeNode(Node):
 
     def control_loop(self):
         """定时器回调：取最新动捕和最新关节状态，执行 IK 并发布命令。"""
+        with self.control_lock:
+            shutdown_requested = self.shutdown_requested
+            paused_or_estop = self.teleop_paused or self.estop_active
+        if shutdown_requested:
+            try:
+                self.timer.cancel()
+            except Exception:
+                pass
+            if rclpy.ok():
+                rclpy.shutdown()
+            return
+
         with self.data_lock:
             mocap_data = snapshot_mocap_data(self.latest_mocap_data)
 
@@ -583,9 +810,14 @@ class MocapBridgeNode(Node):
             return
 
         self.log_frame_index += 1
+        self.frames_total += 1
+
+        if paused_or_estop:
+            return
 
         if time.time() - mocap_data["timestamp"] > DROP_STALE_MOCAP_SECONDS:
-            self.get_logger().warn("动捕数据超时，跳过本帧控制")
+            self.last_warning = "动捕数据超时，跳过本帧控制"
+            self.get_logger().warn(self.last_warning)
             return
 
         self.process_hand_ik(mocap_data)
@@ -726,8 +958,19 @@ class MocapBridgeNode(Node):
                 mocap_reference_position,
             ):
                 return
+            with self.control_lock:
+                need_rezero = self.rezero_requested
+            if need_rezero and self.startup_pose_locked:
+                self._perform_runtime_rezero(
+                    current_q=np.asarray(mocap_data["current_q"], dtype=float),
+                    current_waist_position=mocap_data.get("current_waist_position"),
+                    left_mocap_wrist=left_mocap_wrist,
+                    right_mocap_wrist=right_mocap_wrist,
+                    mocap_reference_position=mocap_reference_position,
+                )
         except (KeyError, RuntimeError, ValueError) as exc:
-            self.get_logger().warn(f"动捕启动零位或胸口参考无效，手臂和腰部保持停发: {exc}")
+            self.last_warning = f"动捕启动零位或胸口参考无效，手臂和腰部保持停发: {exc}"
+            self.get_logger().warn(self.last_warning)
             return
 
         if CONTROL_MODE == "direct":
@@ -757,6 +1000,7 @@ class MocapBridgeNode(Node):
             return
         left_wrist, right_wrist = self.select_ik_targets(target_mapping.left_target, target_mapping.right_target)
 
+        solver_state_backup = snapshot_solver_state(self.ik_solver)
         try:
             from teleop_ik_types import TeleopIKInput
 
@@ -775,13 +1019,13 @@ class MocapBridgeNode(Node):
             )
             if result.reason != "ok":
                 raise RuntimeError(result.reason)
-            sol_q = np.asarray(result.command.positions, dtype=float)
+            raw_sol_q = np.asarray(result.command.positions, dtype=float)
             reference_q = (
                 np.asarray(mocap_data["current_q"], dtype=float)
                 if self.last_command_q is None
                 else self.last_command_q
             )
-            actual_wrist_poses = self.ik_solver.wrist_effector_poses(sol_q)
+            actual_wrist_poses = self.ik_solver.wrist_effector_poses(raw_sol_q)
             wrist_errors = wrist_position_errors(
                 actual_wrist_poses,
                 {
@@ -790,21 +1034,22 @@ class MocapBridgeNode(Node):
                 },
                 CONTROL_SIDE,
             )
-            behavior_reasons = validate_wrist_behavior_candidate(
-                candidate_q=sol_q,
+            self.last_wrist_errors_mm = {side: round(val * 1000.0, 2) for side, val in wrist_errors.items()}
+            sol_q, behavior_reasons, _was_step_clamped = clamp_and_validate_ik_candidate(
+                sol_q=raw_sol_q,
                 reference_q=reference_q,
                 joint_limits=self.ik_solver.joint_limits,
                 control_side=CONTROL_SIDE,
-                wrist_position_error_by_side=wrist_errors,
-                limits=WristBehaviorLimits(
-                    max_wrist_step_rad=MAX_JOINT_DELTA_PER_STEP,
-                    max_elbow_step_rad=MAX_JOINT_DELTA_PER_STEP,
-                ),
+                wrist_errors=wrist_errors,
+                max_step=MAX_JOINT_DELTA_PER_STEP,
             )
             if behavior_reasons:
                 raise RuntimeError(f"腕部行为门禁拒绝候选: {behavior_reasons}")
         except Exception as e:
-            self.get_logger().warn(f"遥操作 IK 求解失败，跳过本帧: {e}")
+            restore_solver_state(self.ik_solver, solver_state_backup)
+            self.frames_rejected += 1
+            self.last_warning = f"遥操作 IK 求解失败，跳过本帧: {e}"
+            self.get_logger().warn(self.last_warning)
             return
 
         if self.should_log() and LOG_IK_RESULT:
@@ -834,6 +1079,7 @@ class MocapBridgeNode(Node):
 
         safe_q = self.apply_safety(sol_q, mocap_data["current_q"])
         if safe_q is None:
+            restore_solver_state(self.ik_solver, solver_state_backup)
             return
 
         safe_waist = self.apply_waist_safety(
@@ -841,13 +1087,17 @@ class MocapBridgeNode(Node):
             mocap_data.get("current_waist_position"),
         )
         if result.command.waist_position is not None and safe_waist is None:
+            restore_solver_state(self.ik_solver, solver_state_backup)
             return
 
         self.publish_to_robot(
             replace(result.command, positions=safe_q, waist_position=safe_waist)
         )
+        self.frames_published += 1
+        self.last_warning = ""
 
         cost_ms = (time.perf_counter() - start_time) * 1000.0
+        self.last_ik_cost_ms = round(cost_ms, 2)
         if cost_ms > TIME_WARNING_THRESHOLD_MS:
             self.get_logger().warn(f"性能警告: IK及管线耗时 {cost_ms:.2f} ms！系统即将跟不上 {CONTROL_RATE_HZ}Hz 帧率！")
 
@@ -960,13 +1210,27 @@ class MocapBridgeNode(Node):
             left_home_position=left_mocap_wrist[:3, 3] - reference,
             right_home_position=right_mocap_wrist[:3, 3] - reference,
         )
+        progress = (
+            1.0
+            if status.ready or STARTUP_HOLD_SECONDS <= 0.0
+            else float(np.clip(status.held_seconds / STARTUP_HOLD_SECONDS, 0.0, 1.0))
+        )
+        hints_zh = format_startup_hints_zh(status.reasons, status.held_seconds, STARTUP_HOLD_SECONDS)
+        self.startup_status_summary = {
+            "locked": bool(status.ready),
+            "held_seconds": round(float(status.held_seconds), 2),
+            "target_seconds": float(STARTUP_HOLD_SECONDS),
+            "progress": round(progress, 3),
+            "reasons": list(status.reasons),
+            "hints_zh": hints_zh,
+        }
         if not status.ready:
             now = time.time()
             if now - self.last_startup_pose_log_time >= 1.0:
-                self.get_logger().warn(
-                    "启动姿态门禁未通过，手臂和腰部保持停发: "
-                    f"held={status.held_seconds:.2f}s reasons={list(status.reasons)} "
-                    f"metrics={to_jsonable(status.metrics)}"
+                pct = int(round(progress * 100))
+                self.get_logger().info(
+                    f"启动自然下垂对齐中 [{pct:3d}%] ({status.held_seconds:.1f}/{STARTUP_HOLD_SECONDS:.1f}s): "
+                    f"{'；'.join(hints_zh)}"
                 )
                 self.last_startup_pose_log_time = now
             return False
@@ -1032,10 +1296,361 @@ class MocapBridgeNode(Node):
         self.safe_baseline_waist = None if current_waist_position is None else float(current_waist_position)
         self.robot_home_initialized = True
         self.startup_pose_locked = True
+        self.startup_status_summary = {
+            "locked": True,
+            "held_seconds": float(STARTUP_HOLD_SECONDS),
+            "target_seconds": float(STARTUP_HOLD_SECONDS),
+            "progress": 1.0,
+            "reasons": [],
+            "hints_zh": ["自然下垂对齐完成，已开始遥操作"],
+        }
         self.get_logger().info(
             "STARTUP_HOME_READY 人体双臂自然下垂已稳定，"
             "机器人当前姿态已设为运行时 Home，方向映射已建立"
         )
+
+    def _perform_runtime_rezero(
+        self,
+        current_q: np.ndarray,
+        current_waist_position: float | None,
+        left_mocap_wrist: np.ndarray,
+        right_mocap_wrist: np.ndarray,
+        mocap_reference_position: np.ndarray | None,
+    ) -> None:
+        """以人体当前手腕 + 机器人当前真实反馈重新对齐零位，实现无跳变离合器恢复/重设零位。"""
+        q = np.asarray(current_q, dtype=float).copy()
+        if CONTROL_MODE == "ik" and self.ik_solver is not None:
+            if current_waist_position is not None and hasattr(self.ik_solver, "last_waist_position"):
+                self.ik_solver.last_waist_position = float(current_waist_position)
+            left_robot_home, right_robot_home = self.ik_solver.wrist_effector_poses(q)
+            self.ik_solver.set_home_q(q)
+            if self.mocap_target_mapper is not None:
+                self.mocap_target_mapper.left_robot_home = left_robot_home.copy()
+                self.mocap_target_mapper.right_robot_home = right_robot_home.copy()
+                self.mocap_target_mapper.position_scale = float(MOCAP_RELATIVE_POSITION_SCALE)
+                self.mocap_target_mapper.control_side = str(CONTROL_SIDE)
+                self.mocap_target_mapper.set_runtime_mocap_home(
+                    left_mocap_wrist=left_mocap_wrist,
+                    right_mocap_wrist=right_mocap_wrist,
+                    mocap_reference_position=mocap_reference_position,
+                )
+        elif CONTROL_MODE == "direct":
+            self.direct_baseline_q = q.copy()
+        elif CONTROL_MODE == "raise_template":
+            self.raise_template_baseline_q = q.copy()
+
+        self.safe_baseline_q = q.copy()
+        self.last_command_q = q.copy()
+        if current_waist_position is not None:
+            self.safe_baseline_waist = float(current_waist_position)
+            self.last_waist_command = float(current_waist_position)
+        with self.control_lock:
+            self.rezero_requested = False
+        self.get_logger().info("REZERO_DONE 已完成无跳变零位重对齐（当前人手位置 <-> 当前机器人姿态）")
+
+    def set_paused(self, paused: bool) -> dict[str, Any]:
+        blocked_by_estop = False
+        with self.control_lock:
+            if not paused and self.estop_active:
+                blocked_by_estop = True
+            else:
+                was_paused = self.teleop_paused
+                self.teleop_paused = bool(paused)
+                if was_paused and not self.teleop_paused and self.startup_pose_locked:
+                    self.rezero_requested = True
+        if blocked_by_estop:
+            return {"ok": False, "error": "急停激活中，请先解除急停再恢复", "state": self.get_status_dict()}
+        if paused:
+            self.get_logger().info("CLUTCH_PAUSED 离合器已分离（暂停下发），机器人保持当前姿态；你可以自由调整站姿/手位")
+        else:
+            self.get_logger().info("CLUTCH_RESUMED 离合器已结合，下一帧自动无跳变重对齐零位并恢复跟随")
+        return {"ok": True, "paused": self.teleop_paused, "state": self.get_status_dict()}
+
+    def toggle_pause(self) -> dict[str, Any]:
+        with self.control_lock:
+            target = not self.teleop_paused
+        return self.set_paused(target)
+
+    def request_rezero(self) -> dict[str, Any]:
+        with self.control_lock:
+            self.rezero_requested = True
+        self.get_logger().info("REZERO_REQUESTED 已请求重设零位，下一活动帧将以当前姿态无跳变对齐")
+        return {"ok": True, "rezero_requested": True, "state": self.get_status_dict()}
+
+    def trigger_estop(self) -> dict[str, Any]:
+        with self.control_lock:
+            self.estop_active = True
+            self.teleop_paused = True
+        self.last_warning = "急停已触发，已停止所有指令下发"
+        self.get_logger().warn("ESTOP_TRIGGERED 急停已触发！已立即停止手臂、腰部与灵巧手命令下发")
+        return {"ok": True, "estop": True, "state": self.get_status_dict()}
+
+    def clear_estop(self) -> dict[str, Any]:
+        with self.control_lock:
+            self.estop_active = False
+            self.teleop_paused = True
+        self.last_warning = ""
+        self.get_logger().info("ESTOP_CLEARED 急停已解除（当前保持暂停状态，按恢复/空格可无跳变继续）")
+        return {"ok": True, "estop": False, "paused": True, "state": self.get_status_dict()}
+
+    def set_position_scale(self, value: float) -> dict[str, Any]:
+        global MOCAP_RELATIVE_POSITION_SCALE
+        clamped = float(np.clip(float(value), 0.10, 1.50))
+        MOCAP_RELATIVE_POSITION_SCALE = round(clamped, 2)
+        if self.mocap_target_mapper is not None:
+            self.mocap_target_mapper.position_scale = MOCAP_RELATIVE_POSITION_SCALE
+        self.get_logger().info(f"SCALE_UPDATED 位置缩放已调整为 {MOCAP_RELATIVE_POSITION_SCALE:.2f}")
+        return {"ok": True, "position_scale": MOCAP_RELATIVE_POSITION_SCALE, "state": self.get_status_dict()}
+
+    def adjust_position_scale(self, delta: float) -> dict[str, Any]:
+        return self.set_position_scale(MOCAP_RELATIVE_POSITION_SCALE + float(delta))
+
+    def set_control_side(self, side: str) -> dict[str, Any]:
+        global CONTROL_SIDE
+        if side not in {"left", "right", "both"}:
+            return {"ok": False, "error": f"不支持的控制侧: {side}"}
+        CONTROL_SIDE = side
+        if self.mocap_target_mapper is not None:
+            self.mocap_target_mapper.control_side = side
+        with self.control_lock:
+            if self.startup_pose_locked:
+                self.rezero_requested = True
+        self.get_logger().info(f"SIDE_UPDATED 控制侧已切换为 {CONTROL_SIDE}（已触发无跳变重对齐）")
+        return {"ok": True, "control_side": CONTROL_SIDE, "state": self.get_status_dict()}
+
+    def request_shutdown(self) -> dict[str, Any]:
+        with self.control_lock:
+            self.teleop_paused = True
+            self.shutdown_requested = True
+        self.get_logger().info("SHUTDOWN_REQUESTED 收到停止请求，节点即将安全退出")
+        return {"ok": True, "stopping": True}
+
+    def handle_control_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action", "")).strip().lower()
+        if action == "pause":
+            return self.set_paused(True)
+        if action == "resume":
+            return self.set_paused(False)
+        if action == "toggle_pause":
+            return self.toggle_pause()
+        if action == "rezero":
+            return self.request_rezero()
+        if action == "estop":
+            return self.trigger_estop()
+        if action == "clear_estop":
+            return self.clear_estop()
+        if action == "set_scale":
+            return self.set_position_scale(float(payload["value"]))
+        if action == "adjust_scale":
+            return self.adjust_position_scale(float(payload.get("delta", 0.0)))
+        if action == "set_side":
+            return self.set_control_side(str(payload["side"]))
+        if action == "stop":
+            return self.request_shutdown()
+        return {"ok": False, "error": f"未知动作: {action}"}
+
+    def _estimate_udp_hz(self, now: float) -> tuple[float, float | None, int]:
+        with self.data_lock:
+            count = self.udp_packet_count
+            times = list(self.udp_packet_times)
+        if not times:
+            return 0.0, None, count
+        age = max(0.0, now - times[-1])
+        recent = [t for t in times if now - t <= 2.0]
+        if len(recent) >= 2 and recent[-1] > recent[0]:
+            hz = (len(recent) - 1) / (recent[-1] - recent[0])
+        elif age < 1.0:
+            hz = float(len(recent))
+        else:
+            hz = 0.0
+        return round(hz, 1), round(age, 2), count
+
+    def get_status_dict(self) -> dict[str, Any]:
+        now = time.time()
+        udp_hz, udp_age, udp_packets = self._estimate_udp_hz(now)
+        with self.state_lock:
+            arm_q = None if self.current_lr_arm_motor_q is None else self.current_lr_arm_motor_q.tolist()
+            arm_age = None if self.last_arm_state_time is None else round(max(0.0, now - self.last_arm_state_time), 2)
+            waist_pos = self.current_waist_position
+            waist_age = None if self.last_waist_state_time is None else round(max(0.0, now - self.last_waist_state_time), 2)
+            last_cmd_q = None if self.last_command_q is None else self.last_command_q.tolist()
+            hand_ready = {
+                side: (
+                    self.hand_feedback[side] is not None
+                    and self.hand_feedback_time[side] is not None
+                    and (now - self.hand_feedback_time[side]) <= HAND_CONTROL_CONFIG.state_timeout_s
+                )
+                for side in ("left", "right")
+            }
+        with self.control_lock:
+            paused = self.teleop_paused
+            estop = self.estop_active
+            rezero_pending = self.rezero_requested
+
+        arm_ready = arm_q is not None and arm_age is not None and arm_age <= ARM_STATE_TIMEOUT_SECONDS
+        waist_ready = waist_pos is not None and waist_age is not None and waist_age <= WAIST_STATE_TIMEOUT_SECONDS
+        if estop:
+            state = "estop"
+        elif paused:
+            state = "paused"
+        elif HAND_ONLY_MODE:
+            state = "hand_only" if (udp_age is not None and udp_age <= DROP_STALE_MOCAP_SECONDS) else "waiting_mocap"
+        elif udp_age is None or udp_age > DROP_STALE_MOCAP_SECONDS:
+            state = "waiting_mocap"
+        elif not arm_ready:
+            state = "waiting_robot"
+        elif not self.startup_pose_locked:
+            state = "aligning"
+        else:
+            state = "running"
+
+        rb_connected = bool(self.rosbridge_client is not None and getattr(self.rosbridge_client, "is_connected", False))
+        return {
+            "ok": True,
+            "state": state,
+            "paused": paused,
+            "estop": estop,
+            "rezero_pending": rezero_pending,
+            "startup_locked": self.startup_pose_locked,
+            "robot_home_initialized": self.robot_home_initialized,
+            "hand_only": HAND_ONLY_MODE,
+            "robot_command_enabled": ENABLE_ROBOT_COMMAND,
+            "control_side": CONTROL_SIDE,
+            "control_mode": CONTROL_MODE,
+            "ik_backend": IK_SOLVER_BACKEND,
+            "position_scale": MOCAP_RELATIVE_POSITION_SCALE,
+            "orientation_scale": MOCAP_RELATIVE_ORIENTATION_SCALE,
+            "max_joint_delta_per_step": MAX_JOINT_DELTA_PER_STEP,
+            "safe_teleop": SAFE_TELEOP_MODE,
+            "safe_rate": SAFE_COMMAND_RATE_HZ,
+            "rosbridge": {
+                "host": ROSBRIDGE_HOST,
+                "port": ROSBRIDGE_PORT,
+                "connected": rb_connected,
+            },
+            "udp": {
+                "ip": self.udp_ip,
+                "port": self.udp_port,
+                "hz": udp_hz,
+                "age_s": udp_age,
+                "packets": udp_packets,
+                "invalid_packets": self.invalid_mocap_packets,
+            },
+            "robot_state": {
+                "arm_ready": arm_ready,
+                "arm_age_s": arm_age,
+                "waist_ready": waist_ready,
+                "waist_pos": None if waist_pos is None else round(float(waist_pos), 4),
+                "arm_q": None if arm_q is None else [round(float(v), 4) for v in arm_q],
+                "last_cmd_q": None if last_cmd_q is None else [round(float(v), 4) for v in last_cmd_q],
+                "hand_ready": hand_ready,
+            },
+            "startup": copy.deepcopy(self.startup_status_summary),
+            "calibration": {
+                "workspace_loaded": self.workspace_calibration is not None,
+                "wrist_loaded": self.wrist_calibration is not None,
+            },
+            "metrics": {
+                "frames_total": self.frames_total,
+                "frames_published": self.frames_published,
+                "frames_rejected": self.frames_rejected,
+                "last_ik_cost_ms": self.last_ik_cost_ms,
+                "last_wrist_errors_mm": dict(self.last_wrist_errors_mm),
+                "last_warning": self.last_warning,
+                "uptime_s": round(max(0.0, now - self.started_at), 1),
+            },
+        }
+
+    def _start_control_api(self) -> None:
+        if CONTROL_API_PORT <= 0:
+            return
+        try:
+            ThreadingHTTPServer.allow_reuse_address = True
+            self.control_server = ThreadingHTTPServer(
+                (CONTROL_API_HOST, int(CONTROL_API_PORT)),
+                _build_control_api_handler(self),
+            )
+            self.control_server_thread = threading.Thread(
+                target=self.control_server.serve_forever,
+                kwargs={"poll_interval": 0.25},
+                daemon=True,
+                name="teleop_control_api",
+            )
+            self.control_server_thread.start()
+        except OSError as exc:
+            self.control_server = None
+            self.get_logger().warn(f"本地状态/控制 API ({CONTROL_API_HOST}:{CONTROL_API_PORT}) 未能绑定: {exc}")
+
+    def _start_hotkey_listener(self) -> None:
+        if not ENABLE_TTY_HOTKEYS or termios is None or tty is None:
+            return
+        try:
+            if not sys.stdin or not sys.stdin.isatty():
+                return
+            fd = sys.stdin.fileno()
+            self._orig_termios = termios.tcgetattr(fd)
+            self._hotkey_fd = fd
+        except Exception:
+            self._orig_termios = None
+            self._hotkey_fd = None
+            return
+        self._hotkey_thread = threading.Thread(
+            target=self._hotkey_loop,
+            daemon=True,
+            name="teleop_tty_hotkeys",
+        )
+        self._hotkey_thread.start()
+
+    def _restore_terminal(self) -> None:
+        if termios is not None and self._orig_termios is not None and self._hotkey_fd is not None:
+            try:
+                termios.tcsetattr(self._hotkey_fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+            self._orig_termios = None
+
+    def _hotkey_loop(self) -> None:
+        assert self._hotkey_fd is not None
+        fd = self._hotkey_fd
+        try:
+            tty.setcbreak(fd)
+            while not self._hotkey_stop.is_set() and rclpy.ok():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    continue
+                ch = sys.stdin.read(1)
+                if not ch:
+                    break
+                if ch == " ":
+                    self.toggle_pause()
+                elif ch in {"r", "R"}:
+                    self.request_rezero()
+                elif ch in {"+", "="}:
+                    self.adjust_position_scale(0.05)
+                elif ch in {"-", "_"}:
+                    self.adjust_position_scale(-0.05)
+                elif ch == "1":
+                    self.set_control_side("left")
+                elif ch == "2":
+                    self.set_control_side("right")
+                elif ch == "3":
+                    self.set_control_side("both")
+                elif ch in {"e", "E"}:
+                    self.trigger_estop()
+                elif ch in {"c", "C"}:
+                    self.clear_estop()
+                elif ch in {"h", "H", "?"}:
+                    self.get_logger().info(
+                        "快捷键说明: [空格]=暂停/恢复 | [R]=重设零位 | [+/-]=缩放±0.05 | "
+                        "[1/2/3]=左/右/双臂 | [E]=急停 | [C]=解除急停 | [Q]=退出"
+                    )
+                elif ch in {"q", "Q"}:
+                    self.request_shutdown()
+                    break
+        except Exception:
+            pass
+        finally:
+            self._restore_terminal()
 
     def mocap_anatomical_wrist_pose(self, mocap_data: dict[str, Any], side: str) -> np.ndarray:
         if self.wrist_calibration is not None and side in self.wrist_calibration.sides:
@@ -1260,6 +1875,16 @@ class MocapBridgeNode(Node):
             self.get_logger().info(text)
 
     def destroy_node(self):
+        self._hotkey_stop.set()
+        self._restore_terminal()
+        if self.control_server is not None:
+            try:
+                self.control_server.shutdown()
+                self.control_server.server_close()
+            except Exception:
+                pass
+            self.control_server = None
+
         self._socket_closed = True
         try:
             self.sock.close()
@@ -1322,6 +1947,13 @@ class MocapBridgeNode(Node):
 
 def parse_runtime_args(args=None):
     parser = argparse.ArgumentParser(description="实时动捕 IK 遥操作节点")
+    parser.add_argument("--host", default=ROSBRIDGE_HOST, help="机器人 rosbridge 地址")
+    parser.add_argument("--port", type=int, default=ROSBRIDGE_PORT, help="机器人 rosbridge 端口")
+    parser.add_argument("--udp-ip", default=UDP_IP, help="动捕 UDP 监听地址")
+    parser.add_argument("--udp-port", type=int, default=UDP_PORT, help="动捕 UDP 监听端口")
+    parser.add_argument("--control-port", type=int, default=CONTROL_API_PORT, help="本机 HTTP 状态/控制端口（0 表示禁用）")
+    parser.add_argument("--log-every-n-frames", type=int, default=LOG_EVERY_N_FRAMES, help="每 N 帧写入一次本地详细日志")
+    parser.add_argument("--no-hotkeys", action="store_true", help="禁用终端键盘快捷键监听")
     parser.add_argument("--device-mode", choices=("glove", "controller", "auto"), default=MOCAP_DEVICE_MODE, help="VR 设备协议模式")
     parser.add_argument("--control-side", choices=("left", "right", "both"), default=CONTROL_SIDE, help="控制左臂、右臂或双臂")
     parser.add_argument("--control-mode", choices=("direct", "ik", "raise_template"), default=CONTROL_MODE, help="direct=骨架直映射；ik=末端位姿 IK；raise_template=立正/侧平举/前平举模板映射")
@@ -1350,6 +1982,8 @@ def parse_runtime_args(args=None):
 
 
 def apply_runtime_args(parsed) -> None:
+    global ROSBRIDGE_HOST, ROSBRIDGE_PORT, UDP_IP, UDP_PORT
+    global CONTROL_API_PORT, LOG_EVERY_N_FRAMES, ENABLE_TTY_HOTKEYS
     global MOCAP_DEVICE_MODE, CONTROL_SIDE, CONTROL_MODE, IK_SOLVER_BACKEND, IK_TASK_MODE
     global MOCAP_RELATIVE_POSITION_SCALE, MOCAP_RELATIVE_ORIENTATION_SCALE, ENABLE_ROBOT_COMMAND
     global WORKSPACE_CALIBRATION_PATH, WRIST_CALIBRATION_PATH
@@ -1358,6 +1992,13 @@ def apply_runtime_args(parsed) -> None:
     global STARTUP_HOLD_SECONDS, STARTUP_HUMAN_VERTICAL_COSINE
     global STARTUP_HUMAN_MIN_WRIST_DROP_M, STARTUP_HUMAN_MAX_LATERAL_OFFSET_M, STARTUP_MAX_HOME_RMS_M
     global DIRECT_RETARGET_RUNTIME_ARGS, HAND_CONTROL_CONFIG
+    ROSBRIDGE_HOST = str(parsed.host)
+    ROSBRIDGE_PORT = int(parsed.port)
+    UDP_IP = str(parsed.udp_ip)
+    UDP_PORT = int(parsed.udp_port)
+    CONTROL_API_PORT = int(parsed.control_port)
+    LOG_EVERY_N_FRAMES = max(1, int(parsed.log_every_n_frames))
+    ENABLE_TTY_HOTKEYS = not bool(parsed.no_hotkeys)
     MOCAP_DEVICE_MODE = parsed.device_mode
     CONTROL_SIDE = parsed.control_side
     CONTROL_MODE = parsed.control_mode
