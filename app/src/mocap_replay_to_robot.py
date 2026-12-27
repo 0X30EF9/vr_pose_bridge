@@ -122,7 +122,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=ROSBRIDGE_PORT, help="rosbridge 端口")
     parser.add_argument("--control-side", choices=("left", "right", "both"), default="right", help="回放控制侧")
     parser.add_argument("--control-mode", choices=("skeleton", "direct", "ik", "raise_template"), default="skeleton", help="skeleton=自动对齐骨架并跟随手腕；direct=高级骨段方向映射；ik=高级末端位姿 IK；raise_template=姿态模板")
-    parser.add_argument("--ik-backend", choices=("teleop_dls", "tiangong2pro_official", "ubtech_casadi"), default="teleop_dls", help="IK 求解后端；官方后端同时控制 31 号腰部关节")
+    parser.add_argument("--ik-backend", choices=("teleop_dls", "platform_ik", "tiangong2pro_official", "ubtech_casadi"), default="teleop_dls", help="IK 求解后端；官方后端同时控制 31 号腰部关节")
     parser.add_argument("--ik-task", choices=("pose", "position_only"), default="pose", help="IK 任务类型：pose=官方完整 TCP 位姿 IK；position_only=实验性锁腕位置 IK")
     parser.add_argument("--rate", "--control-rate", dest="rate", type=float, default=CONTROL_RATE_HZ, help="回放手臂控制频率，默认 100Hz；需要相应的新鲜反馈")
     parser.add_argument("--max-joint-velocity", type=float, default=0.48, help="关节速度上限 rad/s，同时受 URDF 与单步上限约束")
@@ -585,6 +585,10 @@ def make_ik_solver(args: argparse.Namespace, home_q: np.ndarray | None = None):
         from teleop_ik_core import TeleopArmIK
 
         return TeleopArmIK(ik_config)
+    if args.ik_backend == "platform_ik":
+        from teleop_ik_platform import PlatformArmIK
+
+        return PlatformArmIK(ik_config, calibration_profile=getattr(args, "calibration_profile", None))
     if args.ik_backend in {"tiangong2pro_official", "ubtech_casadi"}:
         from teleop_ik_ubtech_casadi import OfficialTiangong2ProIK
 

@@ -409,7 +409,7 @@ def parse_args() -> argparse.Namespace:
 
     check_parser = subparsers.add_parser("check", help="检查目录、入口文件和 Python 依赖")
     check_parser.add_argument("--teleop", action="store_true", default=None, help="同时检查遥操作所需 ROS2/Pinocchio 依赖")
-    check_parser.add_argument("--ik-backend", choices=("teleop_dls", "tiangong2pro_official", "ubtech_casadi"), default=None, help="检查指定后端；仅 legacy 官方后端需要 CasADi")
+    check_parser.add_argument("--ik-backend", choices=("teleop_dls", "platform_ik", "tiangong2pro_official", "ubtech_casadi"), default=None, help="检查指定后端；仅 legacy 官方后端需要 CasADi")
 
     test_parser = subparsers.add_parser("test", help="执行编译检查和最小 UDP 数采自测")
     test_parser.add_argument("--port", type=int, default=None, help="自测使用的本机 UDP 端口")
@@ -473,7 +473,7 @@ def parse_args() -> argparse.Namespace:
     teleop_parser.add_argument("--skip-check", action="store_true", default=None, help="跳过启动前依赖检查")
     teleop_parser.add_argument("--control-side", choices=("left", "right", "both"), default=None, help="实时动捕控制侧")
     teleop_parser.add_argument("--control-mode", choices=("skeleton", "direct", "ik", "raise_template"), default=None, help="skeleton=默认骨架自动映射；direct/ik/raise_template=legacy 高级兼容")
-    teleop_parser.add_argument("--ik-backend", choices=("teleop_dls", "tiangong2pro_official", "ubtech_casadi"), default=None, help="IK 求解后端")
+    teleop_parser.add_argument("--ik-backend", choices=("teleop_dls", "platform_ik", "tiangong2pro_official", "ubtech_casadi"), default=None, help="IK 求解后端")
     teleop_parser.add_argument("--ik-task", choices=("pose", "position_only"), default=None, help="IK 任务类型：pose=官方完整 TCP 位姿 IK；position_only=实验性锁腕位置 IK")
     teleop_parser.add_argument("--position-scale", type=float, default=None, help="骨段方向映射增益，默认 1.0；legacy ik 中表示位置增益")
     teleop_parser.add_argument("--workspace-calibration", type=Path, default=None, help="仅 legacy ik 模式可用；skeleton 拒绝人工标定文件")
@@ -522,7 +522,7 @@ def parse_args() -> argparse.Namespace:
     replay_parser.add_argument("--port", type=int, default=None, help="rosbridge 端口")
     replay_parser.add_argument("--control-side", choices=("left", "right", "both"), default=None, help="回放控制侧")
     replay_parser.add_argument("--control-mode", choices=("skeleton", "direct", "ik", "raise_template"), default=None, help="skeleton=默认骨架自动映射；direct/ik/raise_template=legacy 高级兼容")
-    replay_parser.add_argument("--ik-backend", choices=("teleop_dls", "tiangong2pro_official", "ubtech_casadi"), default=None, help="IK 求解后端")
+    replay_parser.add_argument("--ik-backend", choices=("teleop_dls", "platform_ik", "tiangong2pro_official", "ubtech_casadi"), default=None, help="IK 求解后端")
     replay_parser.add_argument("--ik-task", choices=("pose", "position_only"), default=None, help="IK 任务类型：pose=官方完整 TCP 位姿 IK；position_only=实验性锁腕位置 IK")
     replay_parser.add_argument("--rate", "--control-rate", type=float, default=None, help="回放频率，默认 100Hz")
     replay_parser.add_argument("--max-frames", type=int, default=None, help="最多回放/预览多少帧")

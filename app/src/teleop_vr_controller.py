@@ -161,12 +161,18 @@ class VrControllerConfig:
     position_scale: float = 1.0
     orientation_scale: float = 1.0
     task_mode: str = "pose"
+    ik_backend: str = "teleop_dls"
+    calibration_profile: str | Path | None = None
 
     def __post_init__(self):
         if self.control_side not in {"left", "right", "both"}:
             raise ValueError("control_side must be left, right or both")
         if self.task_mode not in {"pose", "position_only"}:
             raise ValueError("task_mode must be pose or position_only")
+        if self.ik_backend not in {"teleop_dls", "platform_ik"}:
+            raise ValueError("ik_backend must be teleop_dls or platform_ik")
+        if self.calibration_profile is not None and self.ik_backend != "platform_ik":
+            raise ValueError("calibration_profile requires ik_backend='platform_ik'")
         for name in ("control_rate_hz", "max_frame_age_seconds", "max_joint_velocity",
                      "max_joint_delta_per_step", "max_command_delta_from_baseline"):
             if _number(getattr(self, name), name) <= 0:
@@ -196,15 +202,20 @@ class VrControllerRetargeter:
     def __init__(self, config: VrControllerConfig = VrControllerConfig(), solver=None):
         self.config = config
         if solver is None:
-            from teleop_ik_core import TeleopArmIK
-            solver = TeleopArmIK(TeleopIKConfig(
+            ik_cfg = TeleopIKConfig(
                 joint_names=list(ARM_JOINT_NAMES), motor_ids=list(ARM_MOTOR_IDS),
                 task_mode=config.task_mode, control_dt=1.0 / config.control_rate_hz,
                 max_iterations=6, damping=0.08,
                 max_joint_delta_per_step=min(config.max_joint_delta_per_step, config.max_joint_velocity / config.control_rate_hz),
                 smoothing_alpha=1.0, enable_local_log=False, log_to_console=False,
                 show_model_load_progress=False, log_ik_result=False,
-            ))
+            )
+            if config.ik_backend == "platform_ik":
+                from teleop_ik_platform import PlatformArmIK
+                solver = PlatformArmIK(ik_cfg, calibration_profile=config.calibration_profile)
+            else:
+                from teleop_ik_core import TeleopArmIK
+                solver = TeleopArmIK(ik_cfg)
         self.solver = solver
         self.sides = ("left", "right") if config.control_side == "both" else (config.control_side,)
         self._clutches = {side: _Clutch() for side in self.sides}

@@ -6,6 +6,21 @@ from typing import Any
 import numpy as np
 
 from teleop_ik_types import IKCommand
+from teleop_robot_constants import ARM_MOTOR_TEMPLATES
+
+
+def make_arm_motor_templates(control_side: str, spd: float, cur: float) -> list[dict[str, Any]]:
+    """Build `/arm/cmd_pos` motor templates without importing ROS transport libraries."""
+    if control_side == "left":
+        templates = copy.deepcopy(ARM_MOTOR_TEMPLATES[:7])
+    elif control_side == "right":
+        templates = copy.deepcopy(ARM_MOTOR_TEMPLATES[7:])
+    else:
+        templates = copy.deepcopy(ARM_MOTOR_TEMPLATES)
+    for motor in templates:
+        motor["spd"] = float(spd)
+        motor["cur"] = float(cur)
+    return templates
 
 
 def select_command_slice(command: IKCommand, send_scope: str = "controlled_side"):

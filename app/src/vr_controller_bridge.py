@@ -133,13 +133,12 @@ def json_value(value):
 
 def publish_controller_command(gate, command, input_received_at, snapshot, publish, clock=None):
     """Recheck measured state at the send boundary; failed sends never commit."""
-    from teleop_ik_adapters import build_rosbridge_motor_message
-    from mocap_replay_to_robot import make_motor_templates
+    from teleop_ik_adapters import build_rosbridge_motor_message, make_arm_motor_templates
 
     clock = time.monotonic if clock is None else clock
     received, current = snapshot()
     checked = gate.prepare(command, current, received, input_received_at, clock())
-    templates = make_motor_templates(checked.control_side, .7, 2.)
+    templates = make_arm_motor_templates(checked.control_side, .7, 2.)
     build_rosbridge_motor_message(checked, templates)
     received, current = snapshot()
     checked = gate.prepare(checked, current, received, input_received_at, clock())
@@ -161,6 +160,8 @@ def parse_args(argv=None):
     parser.add_argument("--position-scale", type=float, default=1.)
     parser.add_argument("--orientation-scale", type=float, default=1.)
     parser.add_argument("--ik-task", choices=("pose", "position_only"), default="pose")
+    parser.add_argument("--ik-backend", choices=("teleop_dls", "platform_ik"), default="teleop_dls")
+    parser.add_argument("--calibration-profile", type=Path, default=None, help="Optional frozen platform_ik CalibrationProfile JSON")
     parser.add_argument("--max-joint-velocity", type=float, default=.48)
     parser.add_argument("--max-joint-delta-per-step", type=float, default=.06)
     parser.add_argument("--max-command-delta-from-baseline", type=float, default=1.)
@@ -199,7 +200,8 @@ def run(args):
         max_joint_velocity=args.max_joint_velocity, max_joint_delta_per_step=args.max_joint_delta_per_step,
         max_command_delta_from_baseline=args.max_command_delta_from_baseline,
         position_scale=args.position_scale, orientation_scale=args.orientation_scale,
-        task_mode=args.ik_task))
+        task_mode=args.ik_task, ik_backend=args.ik_backend,
+        calibration_profile=args.calibration_profile))
     client = subscriber = publisher = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     preview_q = np.zeros(14) if args.initial_q is None else np.asarray(args.initial_q, dtype=float)

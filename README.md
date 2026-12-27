@@ -72,6 +72,8 @@ python run.py controller --ik-task position_only
 python run.py controller --preview-robot
 # 显式接入机器人发布
 python run.py controller --execute
+# 切换统一 platform_ik 求解后端，并可选加载 6D 自标定档案
+python app/src/vr_controller_bridge.py --ik-backend platform_ik --calibration-profile path/to/cal.json
 # 独立 URDF 物理验证与交互回放
 python run.py controller-simulate --control-hz 100 --duration 4 --realtime
 ```
