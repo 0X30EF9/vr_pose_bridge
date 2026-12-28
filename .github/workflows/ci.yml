@@ -27,6 +27,10 @@ jobs:
           pip install --no-deps "git+https://github.com/0X30EF9/platform_ik.git@main"
 
       - name: Run pytest suite
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: python -m pytest -q app/src/tests
 
       - name: Run offline skeleton demo replay
