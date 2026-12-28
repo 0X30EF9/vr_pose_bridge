@@ -12,7 +12,7 @@ import numpy as np
 import pinocchio as pin
 
 from teleop_ik_core import TeleopArmIK
-from teleop_ik_platform import PlatformArmIK
+from teleop_ik_platform import PlatformArmIK, _import_platform_ik
 from teleop_ik_types import TeleopIKConfig, TeleopIKInput
 from teleop_joint_schema import ARM_JOINT_NAMES, ARM_MOTOR_IDS
 from teleop_vr_controller import (
@@ -21,6 +21,14 @@ from teleop_vr_controller import (
     VrControllerConfig,
     VrControllerRetargeter,
 )
+
+
+def _has_platform_ik() -> bool:
+    try:
+        _import_platform_ik()
+        return True
+    except ImportError:
+        return False
 
 
 def _make_config(task_mode: str = "pose", max_step: float = 0.06) -> TeleopIKConfig:
@@ -40,6 +48,7 @@ def _make_config(task_mode: str = "pose", max_step: float = 0.06) -> TeleopIKCon
     )
 
 
+@unittest.skipUnless(_has_platform_ik(), "platform_ik ('ik' package) not installed")
 class PlatformIKIntegrationTests(unittest.TestCase):
     def test_fk_matches_teleop_arm_ik_exactly(self) -> None:
         cfg = _make_config()

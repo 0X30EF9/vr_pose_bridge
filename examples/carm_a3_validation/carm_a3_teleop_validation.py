@@ -136,6 +136,8 @@ class CarmA3SingleArmSolver:
         hi = np.minimum.reduce(
             (self.kinematics.upper_limits, q6_cur + self.max_step_rad, q6_ref + self.max_step_rad)
         )
+        if np.any(lo > hi + 1e-12):
+            raise ValueError("CARM A3 measured feedback and last-command safety bounds do not overlap")
         q6_out = np.clip(res.q, lo, hi)
         limited = bool(not np.allclose(q6_out, res.q, atol=1e-12))
 
