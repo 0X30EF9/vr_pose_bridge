@@ -1,0 +1,36 @@
+{
+  "robot": "CVTE CARM A3 (A3_DM86_C, fw 1.0.260819)",
+  "trajectory": "6-DoF Unity VR Controller Teleop (Clutch #1 3D arc+RPY -> 0.35s Unclutched Hold -> Clutch #2 Zero-Jump Return)",
+  "total_streamed_steps": 322,
+  "actual_rate_hz": 50.0,
+  "loop_dt_ms_median": 20.0,
+  "loop_dt_ms_p95": 20.14,
+  "unclutched_hold_0p35s_drift_mm": 5.042,
+  "reanchor_joint_continuity_err_deg": 0.252,
+  "combined_lag_comp_pos_rmse_mm": 3.692,
+  "combined_lag_comp_pos_max_mm": 6.676,
+  "combined_lag_comp_ori_rmse_deg": 0.563,
+  "combined_lag_comp_ori_max_deg": 0.829,
+  "phase1_clutch1": {
+    "steps": 161,
+    "inst_pos_err_mm_mean": 6.669,
+    "inst_pos_err_mm_max": 11.792,
+    "inst_ori_err_deg_mean": 1.157,
+    "inst_ori_err_deg_max": 1.639,
+    "lag_comp_pos_rmse_mm": 3.411,
+    "lag_comp_ori_rmse_deg": 0.565,
+    "estimated_servo_lag_ms": 140.0,
+    "joint_max_err_deg": 2.616
+  },
+  "phase3_clutch2": {
+    "steps": 161,
+    "inst_pos_err_mm_mean": 7.953,
+    "inst_pos_err_mm_max": 13.781,
+    "inst_ori_err_deg_mean": 1.139,
+    "inst_ori_err_deg_max": 1.727,
+    "lag_comp_pos_rmse_mm": 3.953,
+    "lag_comp_ori_rmse_deg": 0.561,
+    "estimated_servo_lag_ms": 140.0,
+    "joint_max_err_deg": 4.196
+  }
+}

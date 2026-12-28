@@ -80,6 +80,13 @@ python run.py controller-simulate --control-hz 100 --duration 4 --realtime
 
 新接口显式区分 Unity、原生 OpenXR 和机器人坐标，单位为米、四元数为 XYZW。当前仅发布启用侧的手臂，不驱动腰部或手指。安装、Unity 设置、坐标公式、直接机器人基坐标 IK API 和验证范围见 [手柄说明](docs/vr-controller.md)。
 
+### 6 轴协作机械臂真机验证（CVTE CARM A3，2026-12-28）
+
+为补齐 VR 手柄遥操作链路在实体硬件上的实测证据，在 [`examples/carm_a3_validation/`](examples/carm_a3_validation/) 中将 `parse_controller_packet` + `VrControllerRetargeter` + `platform_ik` LM 求解后端接入真实 **CVTE CARM A3 6-DoF 协作机械臂**，完整运行 4 阶段测试（Clutch #1 6-DoF 空间弧线与腕部 RPY 跟踪 → 松手移动手柄与 `0.000 rad` 无跳变重锚 → Clutch #2 回程 → 丢追与闪断安全锁存）：
+
+- **端到端软件链路（本机 Unity JSON UDP 回环，347 帧）**：UDP 收包→解析→重映射→`platform_ik` 求解→安全门控总耗时中位数 **`0.513 ms`**（P95 `0.884 ms`，IK 中位 `0.120 ms`），规划 6-DoF RMSE **`0.007 mm / 0.0005°`**；`15/15` 松手帧抑制、`3/3` 重锚零跳变（`0.0000 rad`）、丢追与未松手闪断全部拦截通过。
+- **真机 50 Hz 流式执行（`track_joint`，`speed_level=1.0`，322 步）**：实测周期 **`50.00 Hz`**（`loop_dt` 中位 `20.00 ms` / P95 `20.14 ms`），滞后补偿 6-DoF 跟踪误差 **`3.692 mm / 0.563°` RMSE**（最大姿态误差 `0.829°`），`0.35 s` 离合停发到位后重锚关节连续误差 **`0.252°`**，全程零异常。详见 [CVTE CARM A3 真机验证报告](docs/carm_a3_real_hardware_validation.md)。
+
 ## 离线预览
 
 离线回放不需要 ROS 2、机器人连接或手部 SDK。使用当前 Python 环境安装这些依赖后，从仓库根目录运行合成样本：
